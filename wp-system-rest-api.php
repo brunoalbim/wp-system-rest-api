@@ -3,7 +3,7 @@
  * Plugin Name: WP System REST API
  * Plugin URI: https://github.com/brunoalbim/wp-system-rest-api
  * Description: Exibe informações do sistema WordPress via REST API protegida por autenticação. Inclui integração com UpdraftPlus para visibilidade de backups.
- * Version: 0.4.3
+ * Version: 0.5.0
  * Author: Bruno Albim
  * Author URI: https://github.com/brunoalbim
  * License: GPL v2 or later
@@ -94,6 +94,7 @@ class WP_System_REST_API {
                 'php_version'       => $this->get_php_version(),
                 'theme'             => $this->get_theme_info(),
                 'plugins'           => $this->get_plugins_info(),
+                'mu_plugins'        => $this->get_mu_plugins_info(),
             );
 
             $system_data['timestamp']     = current_time( 'mysql' );
@@ -182,6 +183,7 @@ class WP_System_REST_API {
             }
 
             $plugins_data[] = array(
+                'file'             => $plugin_path,
                 'name'             => $plugin_info['Name'],
                 'version'          => $plugin_info['Version'],
                 'active'           => $is_active,
@@ -196,9 +198,37 @@ class WP_System_REST_API {
         return $plugins_data;
     }
 
+    /**
+     * Plugins obrigatórios (wp-content/mu-plugins): sempre ativos, sem atualização pelo painel.
+     */
+    private function get_mu_plugins_info() {
+        if ( ! function_exists( 'get_mu_plugins' ) ) {
+            require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        }
+
+        $mu_plugins = array();
+        foreach ( get_mu_plugins() as $plugin_path => $plugin_info ) {
+            $mu_plugins[] = array(
+                'file'    => $plugin_path,
+                'name'    => $plugin_info['Name'] !== '' ? $plugin_info['Name'] : $plugin_path,
+                'version' => $plugin_info['Version'],
+                'author'  => strip_tags( $plugin_info['Author'] ),
+            );
+        }
+
+        return $mu_plugins;
+    }
+
     // -------------------------------------------------------------------------
-    // Endpoint /backup (novo — lê dados do UpdraftPlus via wp_options)
+    // Endpoint /backup (lê dados do UpdraftPlus via opções do plugin)
     // -------------------------------------------------------------------------
+
+    // Teto de entradas devolvidas no histórico (o UpdraftPlus só guarda o que a retenção mantém)
+    const BACKUP_HISTORY_LIMIT = 100;
+
+    // SHA1 e SHA256 de um arquivo vazio: checksum assim não comprova conteúdo
+    const EMPTY_SHA1   = 'da39a3ee5e6b4b0d3255bfef95601890afd80709';
+    const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
     public function handle_backup_request( $request ) {
         try {
@@ -208,24 +238,32 @@ class WP_System_REST_API {
 
             $version    = $this->get_updraftplus_version();
             $schedule   = $this->get_updraftplus_schedule();
-            $history    = $this->get_updraftplus_history();
+            $last_job   = $this->get_updraftplus_last_job();
+            $all        = $this->get_updraftplus_history( $last_job );
+            $history    = array_slice( $all, 0, self::BACKUP_HISTORY_LIMIT );
             $s3_storage = $this->get_s3_storage_info();
 
             $last_backup = ! empty( $history ) ? $history[0] : array(
                 'status'           => 'never',
                 'timestamp'        => null,
                 'duration_seconds' => null,
+                'nonce'            => null,
+                'label'            => null,
+                'autobackup'       => false,
+                'components'       => array(),
                 'files'            => array(),
                 'error'            => null,
             );
 
             return rest_ensure_response( array(
-                'updraftplus_active'   => true,
-                'updraftplus_version'  => $version,
-                'schedule'             => $schedule,
+                'updraftplus_active'  => true,
+                'updraftplus_version' => $version,
+                'schedule'            => $schedule,
                 'storage'             => $s3_storage,
-                'last_backup'          => $last_backup,
-                'history'              => $history,
+                'last_job'            => $last_job,
+                'last_backup'         => $last_backup,
+                'history'             => $history,
+                'history_total'       => count( $all ),
             ) );
 
         } catch ( Exception $e ) {
@@ -235,6 +273,17 @@ class WP_System_REST_API {
                 array( 'status' => 500 )
             );
         }
+    }
+
+    /**
+     * Lê uma opção do UpdraftPlus pelo helper do próprio plugin (que trata multisite),
+     * com get_option como alternativa.
+     */
+    private function get_updraft_option( $name, $default = null ) {
+        if ( class_exists( 'UpdraftPlus_Options' ) && method_exists( 'UpdraftPlus_Options', 'get_updraft_option' ) ) {
+            return UpdraftPlus_Options::get_updraft_option( $name, $default );
+        }
+        return get_option( $name, $default );
     }
 
     private function is_updraftplus_active() {
@@ -272,7 +321,7 @@ class WP_System_REST_API {
     }
 
     private function get_s3_storage_info() {
-        $raw = get_option( 'updraft_s3generic', null );
+        $raw = $this->get_updraft_option( 'updraft_s3generic', null );
 
         if ( empty( $raw ) ) {
             return null;
@@ -318,45 +367,122 @@ class WP_System_REST_API {
         );
     }
 
-    private function get_updraftplus_schedule() {
-        $files_schedule = get_option( 'updraft_interval', 'manual' );
-        $db_schedule    = get_option( 'updraft_interval_database', 'manual' );
+    /**
+     * Entidades de arquivos que o UpdraftPlus sabe copiar (plugins, themes, uploads,
+     * mu-plugins, others e as de addons, como wpcore e more).
+     */
+    private function get_file_entities() {
+        $entities = array( 'plugins', 'themes', 'uploads', 'mu-plugins', 'others' );
 
-        // Normalizar valores do UpdraftPlus para labels legíveis
-        $label_map = array(
-            'manual'    => 'manual',
-            'daily'     => 'daily',
-            'weekly'    => 'weekly',
-            'fortnightly' => 'fortnightly',
-            'monthly'   => 'monthly',
-            'every4hours'  => 'every4hours',
-            'every8hours'  => 'every8hours',
-            'twicedaily'   => 'twicedaily',
-        );
+        global $updraftplus;
+        if ( is_object( $updraftplus ) && method_exists( $updraftplus, 'get_backupable_file_entities' ) ) {
+            $backupable = $updraftplus->get_backupable_file_entities( true );
+            if ( is_array( $backupable ) && ! empty( $backupable ) ) {
+                $entities = array_keys( $backupable );
+            }
+        }
+
+        return array_values( array_unique( array_merge( $entities, array( 'wpcore', 'more' ) ) ) );
+    }
+
+    private function get_updraftplus_schedule() {
+        $files_schedule = $this->get_updraft_option( 'updraft_interval', 'manual' );
+        $db_schedule    = $this->get_updraft_option( 'updraft_interval_database', 'manual' );
+
+        // Componentes de arquivos marcados para entrar no backup (padrão do UpdraftPlus: incluído)
+        $included = array();
+        foreach ( $this->get_file_entities() as $entity ) {
+            if ( in_array( $entity, array( 'wpcore', 'more' ), true ) && ! $this->entity_is_backupable( $entity ) ) {
+                continue;
+            }
+            $default             = apply_filters( "updraftplus_defaultoption_include_$entity", true );
+            $included[ $entity ] = (bool) $this->get_updraft_option( "updraft_include_$entity", $default );
+        }
+
+        $retain_files = $this->get_updraft_option( 'updraft_retain', 2 );
+        $retain_files = is_numeric( $retain_files ) ? (int) $retain_files : null;
+        $retain_db    = $this->get_updraft_option( 'updraft_retain_db', $retain_files );
+        $retain_db    = is_numeric( $retain_db ) ? (int) $retain_db : $retain_files;
 
         return array(
-            'files'    => isset( $label_map[ $files_schedule ] ) ? $label_map[ $files_schedule ] : $files_schedule,
-            'database' => isset( $label_map[ $db_schedule ] ) ? $label_map[ $db_schedule ] : $db_schedule,
+            'files'    => is_string( $files_schedule ) && $files_schedule !== '' ? $files_schedule : 'manual',
+            'database' => is_string( $db_schedule ) && $db_schedule !== '' ? $db_schedule : 'manual',
+            'included' => $included,
+            'retain'   => array(
+                'files'    => $retain_files,
+                'database' => $retain_db,
+            ),
         );
     }
 
-    private function get_updraftplus_history() {
-        // O UpdraftPlus armazena o histórico completo nesta chave
-        $raw_history = get_option( 'updraft_backup_history', array() );
+    private function entity_is_backupable( $entity ) {
+        global $updraftplus;
+        if ( is_object( $updraftplus ) && method_exists( $updraftplus, 'get_backupable_file_entities' ) ) {
+            $backupable = $updraftplus->get_backupable_file_entities( true );
+            return is_array( $backupable ) && isset( $backupable[ $entity ] );
+        }
+        return false;
+    }
+
+    /**
+     * Resultado do último job (opção updraft_last_backup): sucesso, erros e avisos.
+     */
+    private function get_updraftplus_last_job() {
+        $raw = $this->get_updraft_option( 'updraft_last_backup', array() );
+
+        if ( ! is_array( $raw ) || empty( $raw['backup_time'] ) ) {
+            return null;
+        }
+
+        $errors   = array();
+        $warnings = array();
+
+        if ( ! empty( $raw['errors'] ) && is_array( $raw['errors'] ) ) {
+            foreach ( $raw['errors'] as $err ) {
+                if ( is_wp_error( $err ) ) {
+                    foreach ( $err->get_error_messages() as $msg ) {
+                        $errors[] = wp_strip_all_tags( (string) $msg );
+                    }
+                } elseif ( is_array( $err ) && isset( $err['message'] ) ) {
+                    $level = isset( $err['level'] ) ? $err['level'] : 'error';
+                    if ( 'warning' === $level ) {
+                        $warnings[] = wp_strip_all_tags( (string) $err['message'] );
+                    } elseif ( 'error' === $level ) {
+                        $errors[] = wp_strip_all_tags( (string) $err['message'] );
+                    }
+                } elseif ( is_string( $err ) ) {
+                    $errors[] = wp_strip_all_tags( $err );
+                }
+            }
+        }
+
+        return array(
+            'timestamp' => gmdate( 'Y-m-d\TH:i:s\Z', (int) $raw['backup_time'] ),
+            'nonce'     => isset( $raw['backup_nonce'] ) ? (string) $raw['backup_nonce'] : null,
+            'success'   => ! empty( $raw['success'] ),
+            'errors'    => array_values( array_unique( $errors ) ),
+            'warnings'  => array_values( array_unique( $warnings ) ),
+        );
+    }
+
+    private function get_updraftplus_history( $last_job ) {
+        // O UpdraftPlus armazena o histórico (o que a retenção mantém) nesta chave
+        $raw_history = $this->get_updraft_option( 'updraft_backup_history', array() );
 
         if ( ! is_array( $raw_history ) || empty( $raw_history ) ) {
             return array();
         }
 
-        $history = array();
+        $file_entities = $this->get_file_entities();
+        $history       = array();
 
         // Cada entrada é indexada pelo timestamp Unix do backup
         foreach ( $raw_history as $timestamp => $backup_data ) {
-            if ( ! is_array( $backup_data ) ) {
+            if ( ! is_array( $backup_data ) || ! is_numeric( $timestamp ) ) {
                 continue;
             }
 
-            $entry = $this->parse_backup_entry( (int) $timestamp, $backup_data );
+            $entry = $this->parse_backup_entry( (int) $timestamp, $backup_data, $file_entities, $last_job );
             if ( $entry ) {
                 $history[] = $entry;
             }
@@ -364,20 +490,46 @@ class WP_System_REST_API {
 
         // Ordenar do mais recente para o mais antigo
         usort( $history, function( $a, $b ) {
-            return strtotime( $b['timestamp'] ) - strtotime( $a['timestamp'] );
+            return $b['_ts'] - $a['_ts'];
         } );
 
-        // Retornar apenas os últimos 10
-        return array_slice( $history, 0, 10 );
+        foreach ( $history as &$item ) {
+            unset( $item['_ts'] );
+        }
+        unset( $item );
+
+        return $history;
     }
 
-    private function parse_backup_entry( $timestamp, $backup_data ) {
-        $files   = array();
-        $has_err = false;
-        $error   = null;
+    /**
+     * Tipo exibido para cada entidade: db = banco principal, db1..N = bancos externos.
+     */
+    private function entity_type( $entity ) {
+        if ( 'db' === $entity ) {
+            return 'database';
+        }
+        if ( preg_match( '/^db\d+$/', $entity ) ) {
+            return 'database-extra';
+        }
+        return $entity;
+    }
 
-        // Tipos de componentes que o UpdraftPlus faz backup
-        $component_types = array( 'db', 'plugins', 'themes', 'uploads', 'others' );
+    private function parse_backup_entry( $timestamp, $backup_data, $file_entities, $last_job ) {
+        $files      = array();
+        $components = array();
+        $has_err    = false;
+        $error      = null;
+
+        // Entidades presentes: bancos (db, db1, db2...) e entidades de arquivos conhecidas
+        $entities = array();
+        foreach ( array_keys( $backup_data ) as $key ) {
+            if ( ! is_string( $key ) || '-size' === substr( $key, -5 ) ) {
+                continue;
+            }
+            if ( preg_match( '/^db\d*$/', $key ) || in_array( $key, $file_entities, true ) ) {
+                $entities[] = $key;
+            }
+        }
 
         // Nomes de arquivos já enviados ao remoto (gravados pelo UpdraftPlus após upload)
         $remote_sent = array();
@@ -391,57 +543,80 @@ class WP_System_REST_API {
             }
         }
 
-        foreach ( $component_types as $type ) {
-            if ( empty( $backup_data[ $type ] ) ) {
+        $checksums = isset( $backup_data['checksums'] ) && is_array( $backup_data['checksums'] ) ? $backup_data['checksums'] : array();
+
+        foreach ( $entities as $entity ) {
+            if ( empty( $backup_data[ $entity ] ) ) {
                 continue;
             }
 
-            $component_files = is_array( $backup_data[ $type ] )
-                ? $backup_data[ $type ]
-                : array( $backup_data[ $type ] );
+            $component_files = is_array( $backup_data[ $entity ] )
+                ? $backup_data[ $entity ]
+                : array( $backup_data[ $entity ] );
 
-            foreach ( $component_files as $filename ) {
-                if ( ! is_string( $filename ) ) {
+            $type = $this->entity_type( $entity );
+
+            foreach ( $component_files as $findex => $filename ) {
+                if ( ! is_string( $filename ) || '' === $filename ) {
                     continue;
                 }
+                $findex = is_numeric( $findex ) ? (int) $findex : 0;
 
-                $local_path  = trailingslashit( WP_CONTENT_DIR ) . 'updraft/' . $filename;
-                $exists_local = file_exists( $local_path );
+                $local_path    = trailingslashit( WP_CONTENT_DIR ) . 'updraft/' . $filename;
+                $exists_local  = file_exists( $local_path );
                 $exists_remote = in_array( $filename, $remote_sent, true );
 
-                $size = 0;
-                if ( $exists_local ) {
+                // Tamanho pela posição do arquivo: índice 0 = "{entidade}-size", índice N = "{entidade}N-size".
+                // Sem a chave e sem o arquivo local, o tamanho é desconhecido (null), nunca 0.
+                $size_key = ( 0 === $findex ) ? $entity . '-size' : $entity . $findex . '-size';
+                $size     = null;
+                if ( isset( $backup_data[ $size_key ] ) && is_numeric( $backup_data[ $size_key ] ) ) {
+                    $size = (int) $backup_data[ $size_key ];
+                } elseif ( $exists_local ) {
                     $size = (int) filesize( $local_path );
-                } elseif ( isset( $backup_data[ $type . '-size' ] ) ) {
-                    // UpdraftPlus armazena o tamanho total do componente em "{type}-size"
-                    // quando os arquivos já foram enviados ao remoto e deletados localmente
-                    $type_size = $backup_data[ $type . '-size' ];
-                    $component_files_count = count( $component_files );
-                    $size = $component_files_count > 0 ? (int) ( $type_size / $component_files_count ) : 0;
+                }
+
+                // Checksum do arquivo (chave "{entidade}{índice}"); o de arquivo vazio não conta
+                $has_checksum = false;
+                $ckey         = $entity . $findex;
+                foreach ( array( 'sha1', 'sha256' ) as $algo ) {
+                    foreach ( array( $ckey, $ckey . '.crypt' ) as $key ) {
+                        if ( empty( $checksums[ $algo ][ $key ] ) || ! is_string( $checksums[ $algo ][ $key ] ) ) {
+                            continue;
+                        }
+                        $value = strtolower( $checksums[ $algo ][ $key ] );
+                        if ( self::EMPTY_SHA1 !== $value && self::EMPTY_SHA256 !== $value ) {
+                            $has_checksum = true;
+                        }
+                    }
                 }
 
                 // Determinar localização do arquivo
                 if ( $exists_local && $exists_remote ) {
                     $storage = 'both';
-                } elseif ( $exists_remote ) {
-                    $storage = 's3';
                 } elseif ( $exists_local ) {
                     $storage = 'local';
                 } else {
-                    // Arquivo não encontrado localmente mas registrado no histórico = remoto
+                    // Enviado ao remoto, ou registrado no histórico sem cópia local = remoto
                     $storage = 's3';
                 }
 
                 $files[] = array(
-                    'type'       => $type === 'db' ? 'database' : $type,
-                    'filename'   => $filename,
-                    'size_bytes' => $size,
-                    'storage'    => $storage,
+                    'type'         => $type,
+                    'entity'       => $entity,
+                    'filename'     => $filename,
+                    'size_bytes'   => $size,
+                    'storage'      => $storage,
+                    'has_checksum' => $has_checksum,
                 );
+
+                if ( ! in_array( $type, $components, true ) ) {
+                    $components[] = $type;
+                }
             }
         }
 
-        // Verificar erros registrados pelo UpdraftPlus
+        // Erros gravados junto da entrada (versões antigas do UpdraftPlus)
         if ( ! empty( $backup_data['jobdata'] ) ) {
             $jobdata = maybe_unserialize( $backup_data['jobdata'] );
             if ( is_array( $jobdata ) && ! empty( $jobdata['last_error'] ) ) {
@@ -450,10 +625,21 @@ class WP_System_REST_API {
             }
         }
 
+        // Erros do último job (updraft_last_backup), quando ele corresponde a esta entrada
+        $nonce = isset( $backup_data['nonce'] ) ? (string) $backup_data['nonce'] : null;
+        if ( is_array( $last_job ) && ! $last_job['success'] && ! empty( $last_job['errors'] ) ) {
+            $job_ts  = strtotime( $last_job['timestamp'] );
+            $matches = ( $job_ts && $job_ts === $timestamp ) || ( $nonce && $last_job['nonce'] === $nonce );
+            if ( $matches ) {
+                $has_err = true;
+                $error   = $error ? $error : implode( ' | ', array_slice( $last_job['errors'], 0, 3 ) );
+            }
+        }
+
         // Determinar status
         if ( $has_err ) {
             $status = 'failed';
-        } elseif ( ! empty( $backup_data['nonce'] ) && empty( $files ) ) {
+        } elseif ( $nonce && empty( $files ) ) {
             // Backup iniciado mas sem arquivos registrados = pode estar rodando
             $status = 'running';
         } elseif ( ! empty( $files ) ) {
@@ -478,9 +664,14 @@ class WP_System_REST_API {
         }
 
         return array(
+            '_ts'              => $timestamp,
             'status'           => $status,
             'timestamp'        => gmdate( 'Y-m-d\TH:i:s\Z', $timestamp ),
             'duration_seconds' => $duration,
+            'nonce'            => $nonce,
+            'label'            => isset( $backup_data['label'] ) && is_string( $backup_data['label'] ) ? $backup_data['label'] : null,
+            'autobackup'       => ! empty( $backup_data['autobackup'] ),
+            'components'       => $components,
             'files'            => $files,
             'error'            => $error,
         );

@@ -9,9 +9,10 @@ Expõe informações do sistema WordPress via REST API protegida por autenticaç
 - Versão do WordPress
 - Versão do PHP
 - Tema ativo (com informações de atualização)
-- Lista completa de plugins instalados (ativos e inativos)
+- Lista completa de plugins instalados (ativos e inativos), com o arquivo de cada um
+- Plugins obrigatórios (mu-plugins)
 - Status de atualizações disponíveis
-- Dados de backups do Updraft
+- Dados de backups do UpdraftPlus: histórico completo, componentes de cada backup (banco, plugins, temas, uploads, mu-plugins, outros), tamanhos, checksums e resultado do último job
 
 ## ✨ Características
 
@@ -195,6 +196,7 @@ if ($http_code === 200) {
   },
   "plugins": [
     {
+      "file": "akismet/akismet.php",
       "name": "Akismet Anti-spam: Spam Protection",
       "version": "5.3",
       "active": true,
@@ -205,6 +207,7 @@ if ($http_code === 200) {
       "plugin_uri": "https://akismet.com/"
     },
     {
+      "file": "hello.php",
       "name": "Hello Dolly",
       "version": "1.7.2",
       "active": false,
@@ -213,6 +216,14 @@ if ($http_code === 200) {
       "author": "Matt Mullenweg",
       "description": "This is not just a plugin, it symbolizes the hope and enthusiasm...",
       "plugin_uri": "http://wordpress.org/plugins/hello-dolly/"
+    }
+  ],
+  "mu_plugins": [
+    {
+      "file": "loader.php",
+      "name": "Loader",
+      "version": "1.0",
+      "author": "Equipe"
     }
   ],
   "timestamp": "2024-01-15 10:30:45",
@@ -268,7 +279,9 @@ if ($http_code === 200) {
 | `php_version` | string | Versão do PHP do servidor |
 | `theme` | object | Informações do tema ativo |
 | `plugins` | array | Lista de todos os plugins instalados |
-| `timestamp` | string | Data/hora da requisição (timezone do sit| `timestamp_gmt` | string | Data/hora da requisição (GMT/UTC) |
+| `mu_plugins` | array | Plugins obrigatórios (`wp-content/mu-plugins`) |
+| `timestamp` | string | Data/hora da requisição (timezone do site) |
+| `timestamp_gmt` | string | Data/hora da requisição (GMT/UTC) |
 
 ### Objeto WordPress Version
 
@@ -294,6 +307,7 @@ if ($http_code === 200) {
 
 | Campo | Tipo | Descrição |
 |-------|------|-----------|
+| `file` | string | Arquivo do plugin (ex.: `akismet/akismet.php`), identificador estável |
 | `name` | string | Nome do plugin |
 | `version` | string | Versão atual instalada |
 | `active` | boolean | Se o plugin está ativo |
@@ -302,6 +316,77 @@ if ($http_code === 200) {
 | `author` | string | Autor do plugin |
 | `description` | string | Descrição do plugin |
 | `plugin_uri` | string | URL do site do plugin |
+
+### Objeto mu-plugin (item do array mu_plugins)
+
+| Campo | Tipo | Descrição |
+|-------|------|-----------|
+| `file` | string | Arquivo do plugin dentro de `mu-plugins` |
+| `name` | string | Nome do plugin (ou o arquivo, quando não tem cabeçalho) |
+| `version` | string | Versão declarada no cabeçalho |
+| `author` | string | Autor |
+
+## 💾 Endpoint de backup (UpdraftPlus)
+
+`GET /wp-json/wp-system/v1/backup` lê as opções do UpdraftPlus. Sem o UpdraftPlus ativo, devolve só `{ "updraftplus_active": false }`.
+
+```json
+{
+  "updraftplus_active": true,
+  "updraftplus_version": "1.25.0",
+  "schedule": {
+    "files": "daily",
+    "database": "daily",
+    "included": { "plugins": true, "themes": true, "uploads": true, "mu-plugins": true, "others": true },
+    "retain": { "files": 10, "database": 10 }
+  },
+  "storage": { "path": "bucket/site" },
+  "last_job": {
+    "timestamp": "2026-12-16T01:52:00Z",
+    "nonce": "a1b2c3d4e5f6",
+    "success": true,
+    "errors": [],
+    "warnings": []
+  },
+  "last_backup": { "...": "mesmo formato de um item de history" },
+  "history": [
+    {
+      "status": "success",
+      "timestamp": "2026-12-16T01:52:00Z",
+      "duration_seconds": null,
+      "nonce": "a1b2c3d4e5f6",
+      "label": null,
+      "autobackup": false,
+      "components": ["database", "plugins", "themes", "uploads", "others"],
+      "files": [
+        {
+          "type": "database",
+          "entity": "db",
+          "filename": "backup_2026-12-16-0152_Site_a1b2c3d4e5f6-db.gz",
+          "size_bytes": 880640,
+          "storage": "s3",
+          "has_checksum": true
+        }
+      ],
+      "error": null
+    }
+  ],
+  "history_total": 20
+}
+```
+
+| Campo | Descrição |
+|-------|-----------|
+| `schedule.files` / `schedule.database` | Agendamento dos arquivos e do banco (`manual`, `daily`, `weekly`...) |
+| `schedule.included` | Componentes de arquivos marcados para entrar no backup |
+| `schedule.retain` | Quantos backups de arquivos e de banco o UpdraftPlus mantém |
+| `last_job` | Resultado do último job (`updraft_last_backup`): sucesso, erros e avisos. Falhas do banco às vezes aparecem só como aviso |
+| `history` | Todo o histórico que a retenção mantém, do mais recente ao mais antigo (até 100 itens) |
+| `history[].autobackup` | Backup automático feito antes de uma atualização (costuma ter só parte dos componentes) |
+| `history[].components` | Tipos presentes: `database`, `database-extra` (bancos externos), `plugins`, `themes`, `uploads`, `mu-plugins`, `others`, `wpcore`, `more` |
+| `history[].files[].size_bytes` | Tamanho em bytes, ligado ao arquivo pela posição na lista. `null` quando o UpdraftPlus não registrou e não há cópia local |
+| `history[].files[].has_checksum` | Se o UpdraftPlus registrou checksum (o de arquivo vazio não conta) |
+| `history[].status` | `success`, `failed` (erro no job) ou `running` (sem arquivos ainda) |
 
 ## 🔄 Atualizações
 
