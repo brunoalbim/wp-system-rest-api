@@ -233,7 +233,11 @@ class WP_System_REST_API {
     public function handle_backup_request( $request ) {
         try {
             if ( ! $this->is_updraftplus_active() ) {
-                return rest_ensure_response( array( 'updraftplus_active' => false ) );
+                // Diferencia "desativado" (arquivos ainda no site) de "removido/nunca instalado"
+                return rest_ensure_response( array(
+                    'updraftplus_active'    => false,
+                    'updraftplus_installed' => $this->is_updraftplus_installed(),
+                ) );
             }
 
             $version    = $this->get_updraftplus_version();
@@ -256,8 +260,9 @@ class WP_System_REST_API {
             );
 
             return rest_ensure_response( array(
-                'updraftplus_active'  => true,
-                'updraftplus_version' => $version,
+                'updraftplus_active'    => true,
+                'updraftplus_installed' => true,
+                'updraftplus_version'   => $version,
                 'schedule'            => $schedule,
                 'storage'             => $s3_storage,
                 'last_job'            => $last_job,
@@ -286,16 +291,27 @@ class WP_System_REST_API {
         return get_option( $name, $default );
     }
 
+    // Variantes do UpdraftPlus (gratuita e premium)
+    const UPDRAFTPLUS_SLUGS = array(
+        'updraftplus/updraftplus.php',
+        'updraftplus-premium/updraftplus.php',
+    );
+
+    private function is_updraftplus_installed() {
+        foreach ( self::UPDRAFTPLUS_SLUGS as $slug ) {
+            if ( file_exists( WP_PLUGIN_DIR . '/' . $slug ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private function is_updraftplus_active() {
         if ( ! function_exists( 'is_plugin_active' ) ) {
             require_once ABSPATH . 'wp-admin/includes/plugin.php';
         }
         // Verificar se qualquer variante do UpdraftPlus está ativa
-        $slugs = array(
-            'updraftplus/updraftplus.php',
-            'updraftplus-premium/updraftplus.php',
-        );
-        foreach ( $slugs as $slug ) {
+        foreach ( self::UPDRAFTPLUS_SLUGS as $slug ) {
             if ( is_plugin_active( $slug ) ) {
                 return true;
             }

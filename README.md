@@ -328,11 +328,12 @@ if ($http_code === 200) {
 
 ## 💾 Endpoint de backup (UpdraftPlus)
 
-`GET /wp-json/wp-system/v1/backup` lê as opções do UpdraftPlus. Sem o UpdraftPlus ativo, devolve só `{ "updraftplus_active": false }`.
+`GET /wp-json/wp-system/v1/backup` lê as opções do UpdraftPlus. Sem o UpdraftPlus ativo, devolve só `{ "updraftplus_active": false, "updraftplus_installed": true }` (`updraftplus_installed` é `false` quando o plugin foi removido ou nunca foi instalado).
 
 ```json
 {
   "updraftplus_active": true,
+  "updraftplus_installed": true,
   "updraftplus_version": "1.25.0",
   "schedule": {
     "files": "daily",
@@ -377,6 +378,7 @@ if ($http_code === 200) {
 
 | Campo | Descrição |
 |-------|-----------|
+| `updraftplus_installed` | Se os arquivos do UpdraftPlus estão no site. Com `updraftplus_active: false`, separa "desativado" de "removido" |
 | `schedule.files` / `schedule.database` | Agendamento dos arquivos e do banco (`manual`, `daily`, `weekly`...) |
 | `schedule.included` | Componentes de arquivos marcados para entrar no backup |
 | `schedule.retain` | Quantos backups de arquivos e de banco o UpdraftPlus mantém |
