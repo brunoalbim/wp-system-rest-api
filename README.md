@@ -60,6 +60,8 @@ GET /wp-json/wp-system/v1/info
 GET /wp-json/wp-system/v1/backup
 ```
 
+Desde a 0.5.1, o histórico (`updraft_backup_history`) e o último job (`updraft_last_backup`) são lidos direto do banco, sem o cache de objetos. Em sites com LiteSpeed Object Cache, Redis ou Memcached, a cópia em cache podia ficar dias desatualizada.
+
 ### Autenticação
 
 Use HTTP Basic Authentication com suas credenciais WordPress e a Application Password:

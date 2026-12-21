@@ -3,7 +3,7 @@
  * Plugin Name: WP System REST API
  * Plugin URI: https://github.com/brunoalbim/wp-system-rest-api
  * Description: Exibe informações do sistema WordPress via REST API protegida por autenticação. Inclui integração com UpdraftPlus para visibilidade de backups.
- * Version: 0.5.0
+ * Version: 0.5.1
  * Author: Bruno Albim
  * Author URI: https://github.com/brunoalbim
  * License: GPL v2 or later
@@ -291,6 +291,39 @@ class WP_System_REST_API {
         return get_option( $name, $default );
     }
 
+    /**
+     * Lê uma opção do UpdraftPlus direto do banco, sem o cache de objetos.
+     *
+     * Com cache de objetos persistente (LiteSpeed, Redis, Memcached), a cópia em cache do
+     * histórico pode ficar dias desatualizada: o backup roda em segundo plano e nem toda
+     * gravação chega ao cache. O próprio UpdraftPlus lê o histórico do banco pelo mesmo
+     * motivo (UpdraftPlus_Backup_History::always_get_from_db). Sem registro no banco,
+     * volta para a leitura normal.
+     */
+    private function get_updraft_option_fresh( $name, $default = null ) {
+        global $wpdb;
+
+        if ( is_multisite() ) {
+            $raw = $wpdb->get_var( $wpdb->prepare(
+                "SELECT meta_value FROM {$wpdb->sitemeta} WHERE meta_key = %s AND site_id = %d LIMIT 1",
+                $name,
+                get_current_network_id()
+            ) );
+        } else {
+            $raw = $wpdb->get_var( $wpdb->prepare(
+                "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1",
+                $name
+            ) );
+        }
+
+        if ( null === $raw ) {
+            return $this->get_updraft_option( $name, $default );
+        }
+
+        // Mesmo filtro que UpdraftPlus_Options::get_updraft_option aplica
+        return apply_filters( 'updraftplus_get_option', maybe_unserialize( $raw ), $name, $default );
+    }
+
     // Variantes do UpdraftPlus (gratuita e premium)
     const UPDRAFTPLUS_SLUGS = array(
         'updraftplus/updraftplus.php',
@@ -444,7 +477,7 @@ class WP_System_REST_API {
      * Resultado do último job (opção updraft_last_backup): sucesso, erros e avisos.
      */
     private function get_updraftplus_last_job() {
-        $raw = $this->get_updraft_option( 'updraft_last_backup', array() );
+        $raw = $this->get_updraft_option_fresh( 'updraft_last_backup', array() );
 
         if ( ! is_array( $raw ) || empty( $raw['backup_time'] ) ) {
             return null;
@@ -483,7 +516,7 @@ class WP_System_REST_API {
 
     private function get_updraftplus_history( $last_job ) {
         // O UpdraftPlus armazena o histórico (o que a retenção mantém) nesta chave
-        $raw_history = $this->get_updraft_option( 'updraft_backup_history', array() );
+        $raw_history = $this->get_updraft_option_fresh( 'updraft_backup_history', array() );
 
         if ( ! is_array( $raw_history ) || empty( $raw_history ) ) {
             return array();
