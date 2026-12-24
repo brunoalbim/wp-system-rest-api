@@ -37,6 +37,18 @@ Expõe informações do sistema WordPress via REST API protegida por autenticaç
 
 O plugin utiliza o sistema nativo de **Application Passwords** (Senhas de Aplicação) do WordPress.
 
+### Quem pode ler a API
+
+Desde a 0.6.0, só **administradores** (capacidade `manage_options`) leem `/info` e `/backup`. Outros usuários logados recebem 403. Até a 0.5.1, qualquer usuário logado lia, inclusive assinantes e clientes de loja.
+
+Crie a senha de aplicação num usuário administrador, uma senha por integração, com o nome dela. Para uma integração que precisa usar outro perfil, troque a capacidade exigida num plugin ou no tema:
+
+```php
+add_filter( 'wp_system_rest_api_capability', function () {
+    return 'edit_pages'; // editores e administradores
+} );
+```
+
 ### Criando uma Application Password
 
 1. Acesse o painel administrativo do WordPress
@@ -249,6 +261,8 @@ if ($http_code === 200) {
 
 #### 403 Forbidden (Sem permissão)
 
+O usuário está autenticado, mas não é administrador (ou não tem a capacidade definida no filtro `wp_system_rest_api_capability`).
+
 ```json
 {
   "code": "rest_forbidden",
@@ -395,6 +409,8 @@ if ($http_code === 200) {
 ## 🔄 Atualizações
 
 O plugin verifica automaticamente por novas versões usando as [Releases do GitHub](https://github.com/brunoalbim/wp-system-rest-api/releases) como fonte, via [Plugin Update Checker](https://github.com/YahnisElsts/plugin-update-checker). Quando uma nova versão é publicada, ela aparece na tela **Plugins** do wp-admin como qualquer outra atualização, com botão **Atualizar agora**.
+
+Desde a 0.6.0, o verificador é carregado em toda requisição, e não só no wp-admin. Assim, a verificação agendada roda no cron, a atualização automática do WordPress funciona para este plugin e a rota `/info` mostra a atualização dele. Sites na 0.5.1 recebem a 0.6.0 pelo wp-admin, como antes.
 
 ### Como publicar uma nova versão (para mantenedores)
 
