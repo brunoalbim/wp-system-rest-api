@@ -3,7 +3,7 @@
  * Plugin Name: WP System REST API
  * Plugin URI: https://github.com/brunoalbim/wp-system-rest-api
  * Description: Exibe informações do sistema WordPress via REST API protegida por autenticação. Inclui integração com UpdraftPlus para visibilidade de backups.
- * Version: 0.5.1
+ * Version: 0.6.0
  * Author: Bruno Albim
  * Author URI: https://github.com/brunoalbim
  * License: GPL v2 or later
@@ -26,9 +26,14 @@ class WP_System_REST_API {
 
     const API_NAMESPACE = 'wp-system/v1';
 
+    // Capacidade exigida para ler as rotas: administradores (filtro wp_system_rest_api_capability).
+    const DEFAULT_CAPABILITY = 'manage_options';
+
     public function __construct() {
         add_action( 'rest_api_init', array( $this, 'register_routes' ) );
-        add_action( 'admin_init', array( $this, 'register_update_checker' ) );
+        // Criado em toda requisição, não só no wp-admin: o cron do Plugin Update Checker e a
+        // atualização automática do WordPress (que roda no cron) dependem dos ganchos dele.
+        $this->register_update_checker();
     }
 
     public function register_update_checker() {
@@ -63,7 +68,7 @@ class WP_System_REST_API {
         );
     }
 
-    public function check_permission() {
+    public function check_permission( $request = null ) {
         if ( ! is_user_logged_in() ) {
             return new WP_Error(
                 'rest_forbidden',
@@ -72,7 +77,20 @@ class WP_System_REST_API {
             );
         }
 
-        if ( ! current_user_can( 'read' ) ) {
+        /**
+         * Capacidade exigida para ler /info e /backup. Padrão: manage_options (administradores).
+         * Uma integração que usa outro perfil pode trocar, por exemplo:
+         * add_filter( 'wp_system_rest_api_capability', function () { return 'edit_pages'; } );
+         *
+         * @param string               $capability Capacidade exigida.
+         * @param WP_REST_Request|null $request    Requisição atual.
+         */
+        $capability = apply_filters( 'wp_system_rest_api_capability', self::DEFAULT_CAPABILITY, $request );
+        if ( ! is_string( $capability ) || '' === $capability ) {
+            $capability = self::DEFAULT_CAPABILITY;
+        }
+
+        if ( ! current_user_can( $capability ) ) {
             return new WP_Error(
                 'rest_forbidden',
                 __( 'Você não tem permissão para acessar este recurso.', 'wp-system-rest-api' ),
